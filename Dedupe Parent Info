@@ -1,0 +1,211 @@
+/**
+ * Dedupe + merge rows by (Student in Col A) + (Full Name in Col B),
+ * with name "fuzzy" matching (handles Mr./Dr., Jr./Sr., initials, commas, spacing).
+ * - Merges non-conflicting data into the first (primary) row of each duplicate group.
+ * - Normalizes phone numbers so close variations are treated as equal, and stored as 555-555-5555.
+ * - If a real conflict remains for any column (different non-equivalent values),
+ *   the secondary row is kept, highlighted yellow, and only its conflicting cells are left;
+ *   everything else in that row is cleared. (A & B are kept for context.)
+ * - If NO conflicts remain for a secondary row, it is deleted.
+ *
+ * Assumptions:
+ * - Header row is row 1.
+ * - Column A = Student; Column B = Full Name; columns C..last are data to merge.
+ */
+const Dedupe = (() => {
+  const HEADER_ROW = 1;
+  const STUDENT_COL = 1; // A
+  const NAME_COL = 2;    // B
+
+  /** Normalizers & comparators **/
+  function trimLower(s) {
+    return (s ?? '').toString().trim().toLowerCase();
+  }
+
+  function normalizeWhitespace(s) {
+    return (s ?? '').toString().replace(/\s+/g, ' ').trim();
+  }
+
+  function normalizeEmail(s) {
+    const v = (s ?? '').toString().trim();
+    return v ? v.toLowerCase() : v;
+  }
+
+  function normalizePhone(s) {
+    if (!s) return '';
+    const digits = ('' + s).replace(/\D/g, '');
+    if (!digits) return '';
+    if (digits.length === 10) {
+      return `${digits.slice(0,3)}-${digits.slice(3,6)}-${digits.slice(6)}`;
+    }
+    if (digits.length === 11 && digits.startsWith('1')) {
+      const d = digits.slice(1);
+      return `${d.slice(0,3)}-${d.slice(3,6)}-${d.slice(6)}`;
+    }
+    return digits;
+  }
+
+  function looksLikePhone(s) {
+    return /\d/.test((s ?? '').toString());
+  }
+
+  // NEW: name canonicalization for grouping/equality checks on Column B
+  function normalizeName(s) {
+    let v = (s ?? '').toString().trim();
+    if (!v) return '';
+    // strip punctuation we don't care about for equality
+    v = v.replace(/[.,]/g, ' ');
+    v = v.replace(/\s+/g, ' ').trim();
+
+    // drop common honorifics/titles at the start
+    v = v.replace(/^(mr|mrs|ms|miss|mx|dr|prof|professor|rev|fr|sir|madam|lady|lord)\b\.?\s*/i, '');
+
+    // drop common suffixes at the end
+    v = v.replace(/\s+\b(jr|sr|ii|iii|iv|v|phd|m\.?d\.?|esq|esquire)\.?$/i, '').trim();
+
+    // remove standalone middle initials (A. or A)
+    v = v.replace(/\b([A-Za-z])\.?(?=\s+[A-Za-z])/g, '').replace(/\s+/g, ' ').trim();
+
+    // lower for equality use
+    return v.toLowerCase();
+  }
+
+  function valuesEquivalent(a, b) {
+    const aBlank = a === '' || a === null || a === undefined;
+    const bBlank = b === '' || b === null || b === undefined;
+    if (aBlank && bBlank) return true;
+    if (aBlank || bBlank) return false;
+
+    const aStr = (a + '').trim();
+    const bStr = (b + '').trim();
+
+    if (looksLikePhone(aStr) || looksLikePhone(bStr)) {
+      return normalizePhone(aStr) === normalizePhone(bStr);
+    }
+    if (aStr.includes('@') || bStr.includes('@')) {
+      return normalizeEmail(aStr) === normalizeEmail(bStr);
+    }
+
+    // generic text equivalence (case-insensitive, whitespace-collapsed)
+    return trimLower(normalizeWhitespace(aStr)) === trimLower(normalizeWhitespace(bStr));
+  }
+
+  function canonicalize(value) {
+    const v = (value ?? '').toString().trim();
+    if (!v) return v;
+    if (v.includes('@')) return normalizeEmail(v);
+    if (looksLikePhone(v)) return normalizePhone(v);
+    return normalizeWhitespace(v);
+  }
+
+  /** Main merge function */
+  function mergeDuplicates() {
+    const ss = SpreadsheetApp.getActiveSheet();
+    const lastRow = ss.getLastRow();
+    const lastCol = ss.getLastColumn();
+    if (lastRow <= HEADER_ROW) return;
+
+    const range = ss.getRange(HEADER_ROW + 1, 1, lastRow - HEADER_ROW, lastCol);
+    const data = range.getValues();
+
+    // Group row indices by (student, normalizedName)
+    const groups = new Map(); // key -> array of row indices (0-based within data)
+    for (let i = 0; i < data.length; i++) {
+      const row = data[i];
+      const studentRaw = normalizeWhitespace(row[STUDENT_COL - 1]);
+      const nameRaw = normalizeWhitespace(row[NAME_COL - 1]);
+      if (!studentRaw || !nameRaw) continue;
+
+      const studentKey = trimLower(studentRaw);
+      const nameKey = normalizeName(nameRaw); // <-- fuzzy name equivalence
+
+      const key = `${studentKey}||${nameKey}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(i);
+    }
+
+    const rowsToDelete = new Set(); // sheet row numbers
+    const rowsToHighlight = [];     // {sheetRow, cellsToKeep:Set<colIndex1based>}
+
+    groups.forEach(indexes => {
+      if (indexes.length < 2) return;
+
+      const primaryIdx = indexes[0];
+      const primaryRow = data[primaryIdx];
+
+      for (let k = 1; k < indexes.length; k++) {
+        const idx = indexes[k];
+        const secondaryRow = data[idx];
+
+        let hasConflict = false;
+        const conflictCols = new Set();
+
+        for (let c = 3; c <= lastCol; c++) { // C..end
+          const pVal = primaryRow[c - 1];
+          const sVal = secondaryRow[c - 1];
+
+          const pEmpty = pVal === '' || pVal === null || pVal === undefined;
+          const sEmpty = sVal === '' || sVal === null || sVal === undefined;
+
+          if (pEmpty && sEmpty) {
+            continue;
+          } else if (pEmpty && !sEmpty) {
+            primaryRow[c - 1] = canonicalize(sVal);
+          } else if (!pEmpty && sEmpty) {
+            // keep primary
+          } else {
+            if (valuesEquivalent(pVal, sVal)) {
+              primaryRow[c - 1] = canonicalize(pVal);
+            } else {
+              hasConflict = true;
+              conflictCols.add(c);
+            }
+          }
+        }
+
+        if (hasConflict) {
+          rowsToHighlight.push({
+            sheetRow: HEADER_ROW + 1 + idx,
+            cellsToKeep: new Set([...conflictCols, STUDENT_COL, NAME_COL])
+          });
+        } else {
+          rowsToDelete.add(HEADER_ROW + 1 + idx);
+        }
+      }
+
+      data[primaryIdx] = primaryRow;
+    });
+
+    range.setValues(data);
+
+    if (rowsToHighlight.length) {
+      const bgYellow = '#FFF59D';
+      rowsToHighlight.forEach(({ sheetRow, cellsToKeep }) => {
+        if (ss.getLastColumn() >= 3) {
+          const rowRange = ss.getRange(sheetRow, 3, 1, ss.getLastColumn() - 2);
+          const rowValues = rowRange.getValues()[0];
+          const newValues = rowValues.map((val, i) => {
+            const col1 = i + 3;
+            return cellsToKeep.has(col1) ? val : '';
+          });
+          rowRange.setValues([newValues]);
+        }
+        ss.getRange(sheetRow, 1, 1, ss.getLastColumn()).setBackground(bgYellow);
+      });
+    }
+
+    if (rowsToDelete.size) {
+      const toDeleteSortedDesc = Array.from(rowsToDelete).sort((a, b) => b - a);
+      toDeleteSortedDesc.forEach(r => ss.deleteRow(r));
+    }
+  }
+
+  return { mergeDuplicates };
+})();
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('Dedupe Tools')
+    .addItem('Merge duplicates (A+B)', 'Dedupe.mergeDuplicates')
+    .addToUi();
+}
